@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>네잎클로버 찾기</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Jua&display=swap">
+<style>
+  :root { --ink:#0b2410; --paper:#f6f3df; --sun:#ffd84a; --warn:#ff8a5c; }
+  * { box-sizing:border-box; margin:0; }
+  html,body { height:100%; overflow:hidden; background:#0a1c0c; color:var(--paper);
+    font-family:"Jua","Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+    -webkit-user-select:none; user-select:none; -webkit-tap-highlight-color:transparent; }
+  canvas { position:fixed; left:0; top:0; }
+  #field { touch-action:none; cursor:crosshair; }
+  #fx { pointer-events:none; }
+  button { font:inherit; color:inherit; border:0; cursor:pointer; }
+  button:focus-visible { outline:3px solid var(--sun); outline-offset:3px; }
+  [hidden] { display:none !important; }
+
+  #hud { position:fixed; z-index:2; top:max(12px,env(safe-area-inset-top)); left:12px; right:12px;
+    display:flex; align-items:center; gap:8px; pointer-events:none; font-size:18px; }
+  .chip { height:44px; padding:0 16px; border-radius:22px; background:rgba(7,26,10,.86);
+    display:flex; align-items:center; gap:8px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  button.chip { pointer-events:auto; }
+  button.chip:hover { background:#17401d; }
+  button.chip:disabled { opacity:.55; cursor:default; }
+  #timer { flex:1; max-width:420px; min-width:0; }
+  #bar { flex:1; min-width:0; height:10px; border-radius:5px; background:rgba(246,243,223,.2); overflow:hidden; }
+  #fill { height:100%; background:var(--sun); transform-origin:left; border-radius:5px; }
+  #timer.low #fill { background:var(--warn); }
+  #timer.low #sec { color:var(--warn); }
+  #sec { min-width:2ch; text-align:right; }
+  .gap { flex:1; }
+
+  #panel { position:fixed; z-index:3; inset:0; display:grid; place-items:center; padding:20px;
+    background:radial-gradient(circle at center,rgba(4,18,7,.82),rgba(4,18,7,.35)); }
+  #card { text-align:center; max-width:440px; }
+  h1 { font-weight:400; font-size:clamp(42px,12vw,72px); line-height:1.1; text-wrap:balance; word-break:keep-all; }
+  #desc { margin:18px auto 28px; font-size:19px; line-height:1.6; word-break:keep-all; }
+  #start { background:var(--sun); color:var(--ink); font-size:24px; padding:16px 44px; border-radius:34px; }
+  #start:hover { background:#ffe684; }
+  #best { margin-top:20px; font-size:17px; min-height:1.5em; }
+  @media (max-width:560px) {
+    #hud { gap:6px; font-size:16px; flex-wrap:wrap; }
+    .chip { padding:0 12px; }
+    .gap { order:1; }
+    #hint, #mute { order:2; }
+    #timer { order:3; flex:1 0 100%; max-width:none; height:32px; }
+  }
+  @media (max-width:340px) { .long { display:none; } }
+</style>
+</head>
+<body>
+<canvas id="field" aria-label="클로버 밭"></canvas>
+<canvas id="fx" aria-hidden="true"></canvas>
+
+<div id="hud" hidden>
+  <div class="chip"><span>찾은<span class="long"> 클로버</span></span><b id="count">0</b></div>
+  <div class="chip" id="timer"><div id="bar"><div id="fill"></div></div><span id="sec">60</span></div>
+  <div class="gap"></div>
+  <button class="chip" id="hint">힌트 3</button>
+  <button class="chip" id="mute" aria-pressed="false">소리 끄기</button>
+</div>
+
+<div id="panel">
+  <div id="card">
+    <h1 id="title">네잎클로버 찾기</h1>
+    <p id="desc">세잎클로버 사이에 네잎클로버가 딱 하나 숨어 있어요. 찾으면 시간이 늘고, 잘못 누르면 3초가 줄어요.</p>
+    <button id="start">찾으러 가기</button>
+    <p id="best"></p>
+  </div>
+</div>
+
+<script>
+// ---------- 난이도 조절은 여기서 ----------
+const START_TIME = 60;   // 시작 시간(초)
+const MAX_TIME   = 60;   // 최대 시간
+const FIND_BONUS = 10;   // 찾았을 때 추가 시간
+const MISS_COST  = 3;    // 틀렸을 때 깎이는 시간
+const HINTS      = 3;    // 힌트 개수
+const cloversAt  = stage => Math.min(190 + stage * 35, 520); // 스테이지별 맨 윗줄 클로버 수
+
+const $ = id => document.getElementById(id);
+const field = $('field'), fx = $('fx');
+const g = field.getContext('2d'), f = fx.getContext('2d');
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+let W, H, dpr;
+let state = 'menu';      // menu | play | found | over
+let stage = 0, found = 0, time = START_TIME, hints = HINTS, lastTick = -1;
+let R = 30, lucky = null, effects = [], after = null;
+
+// ---------- 클로버 그리기 ----------
+function leafPath(c, L, w) {
+  const x = L * w;
+  c.beginPath();
+  c.moveTo(0, 0);
+  c.bezierCurveTo(-x * .3, -L * .12, -x * .66, -L * .42, -x * .57, -L * .74);
+  c.bezierCurveTo(-x * .5, -L * 1.03, -x * .15, -L * 1.06, 0, -L * .92);
+  c.bezierCurveTo(x * .15, -L * 1.06, x * .5, -L * 1.03, x * .57, -L * .74);
+  c.bezierCurveTo(x * .66, -L * .42, x * .3, -L * .12, 0, 0);
+  c.closePath();
+}
+
+function makeSprite(leaves, r) {
+  const half = r * 1.3, size = Math.ceil(half * 2 * dpr);
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = size;
+  const c = cv.getContext('2d');
+  c.scale(dpr, dpr);
+  c.translate(half, half);
+  const young = Math.random() < .14;                    // 가끔 연둣빛 새잎
+  const hue = young ? rand(92, 104) : rand(108, 128);
+  const sat = rand(42, 58), lit = young ? rand(33, 39) : rand(21, 32);
+  for (let i = 0; i < leaves; i++) {
+    c.save();
+    c.rotate(i * Math.PI * 2 / leaves + rand(-.1, .1));
+    c.translate(0, -r * .04);
+    const L = r * rand(.88, 1), l = lit + rand(-3, 3);
+    leafPath(c, L, leaves === 4 ? .96 : 1.12);
+    const grad = c.createRadialGradient(0, -L * .15, 0, 0, -L * .5, L * .75);
+    grad.addColorStop(0, `hsl(${hue - 8} ${sat}% ${l + 9}%)`);
+    grad.addColorStop(.55, `hsl(${hue} ${sat}% ${l}%)`);
+    grad.addColorStop(1, `hsl(${hue + 5} ${sat}% ${l - 6}%)`);
+    c.shadowColor = 'rgba(0,16,4,.75)';
+    c.shadowBlur = r * .22 * dpr;
+    c.fillStyle = grad;
+    c.fill();
+    c.shadowColor = 'transparent';
+    c.clip();
+    // 한쪽 면에 살짝 그늘
+    c.fillStyle = 'rgba(0,30,8,.13)';
+    c.fillRect(0, -L * 1.1, L, L * 1.2);
+    // 잎맥
+    c.strokeStyle = `hsl(${hue - 12} ${sat}% ${l + 15}% / .45)`;
+    c.lineWidth = Math.max(.6, r * .025);
+    c.beginPath(); c.moveTo(0, 0); c.lineTo(0, -L * .9); c.stroke();
+    c.lineWidth *= .55;
+    c.beginPath();
+    for (let k = 1; k < 5; k++) {
+      const y = -L * k * .17;
+      c.moveTo(0, y); c.lineTo(-L * .5, y - L * .3);
+      c.moveTo(0, y); c.lineTo(L * .5, y - L * .3);
+    }
+    c.stroke();
+    c.restore();
+  }
+  c.fillStyle = `hsl(${hue - 14} ${sat}% ${lit + 20}%)`;
+  c.beginPath(); c.arc(0, 0, r * .055, 0, 7); c.fill();
+  return cv;
+}
+
+function stamp(c, o, scale = 1, x = o.x, y = o.y, rot = o.rot) {
+  const d = R * 2.6 * o.s * scale;
+  c.save();
+  c.translate(x, y); c.rotate(rot);
+  c.drawImage(o.img, -d / 2, -d / 2, d, d);
+  c.restore();
+}
+
+// 흔들린 격자에 클로버를 심어서 빈틈 없이 자연스럽게 채운다
+function plant(step, sprites) {
+  const list = [], off = rand(0, step);
+  for (let row = 0, y = -off; y < H + step; y += step * .9, row++)
+    for (let x = -off - (row % 2) * step / 2; x < W + step; x += step)
+      list.push({ x: x + rand(-.3, .3) * step, y: y + rand(-.3, .3) * step,
+        s: rand(.78, 1.08), rot: rand(0, Math.PI * 2),
+        img: sprites[Math.random() * sprites.length | 0] });
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.random() * (i + 1) | 0;
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list;
+}
+
+function buildField() {
+  const step = Math.max(27, Math.sqrt(W * H / cloversAt(stage)));
+  R = step * .68;
+  const sprites = Array.from({ length: 44 }, () => makeSprite(3, R));
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.fillStyle = '#071a09';
+  g.fillRect(0, 0, W, H);
+  // 아래쪽 잎은 어둡게 깔아 깊이를 만든다
+  for (const shade of [.55, .42]) {
+    for (const o of plant(step * .9, sprites)) stamp(g, o);
+    g.fillStyle = `rgba(3,20,6,${shade})`;
+    g.fillRect(0, 0, W, H);
+  }
+  const top = plant(step, sprites);
+  const m = R * 1.2, head = $('hud').getBoundingClientRect().bottom + 12 + R;
+  lucky = null;
+  if (state !== 'menu') {
+    lucky = { x: rand(m, W - m), y: rand(head, H - m), s: rand(.9, 1.02),
+      rot: rand(0, Math.PI * 2), img: makeSprite(4, R) };
+    // 바로 옆 잎들은 먼저 그려서 네 잎이 모두 보이도록 보장한다
+    const near = o => Math.hypot(o.x - lucky.x, o.y - lucky.y) < R * 1.5;
+    top.filter(near).forEach(o => stamp(g, o));
+    stamp(g, lucky);
+    top.filter(o => !near(o)).forEach(o => stamp(g, o));
+  } else top.forEach(o => stamp(g, o));
+}
+
+function resize() {
+  W = innerWidth; H = innerHeight; dpr = Math.min(devicePixelRatio || 1, 2);
+  for (const c of [field, fx]) {
+    c.width = W * dpr; c.height = H * dpr;
+    c.style.width = W + 'px'; c.style.height = H + 'px';
+  }
+  buildField();
+}
+let resizeJob;
+addEventListener('resize', () => {
+  clearTimeout(resizeJob);
+  resizeJob = setTimeout(() => {
+    // 모바일 주소창이 접히는 정도의 변화는 무시
+    if (innerWidth === W && Math.abs(innerHeight - H) < 120) return;
+    if (state === 'over' && !$('panel').hidden) { state = 'menu'; effects = []; }
+    if (state === 'play' || state === 'menu') resize();
+  }, 150);
+});
+
+// ---------- 소리 ----------
+let audio, muted = false;
+function beep(notes, type = 'triangle', vol = .12) {
+  if (muted) return;
+  try {
+    audio ??= new AudioContext();
+    audio.resume();
+    notes.forEach((hz, i) => {
+      const o = audio.createOscillator(), v = audio.createGain(), t = audio.currentTime + i * .08;
+      o.type = type; o.frequency.value = hz;
+      v.gain.setValueAtTime(vol, t);
+      v.gain.exponentialRampToValueAtTime(.001, t + .22);
+      o.connect(v).connect(audio.destination);
+      o.start(t); o.stop(t + .24);
+    });
+  } catch {}
+}
+
+// ---------- 진행 ----------
+const store = {
+  get best() { try { return +localStorage.getItem('clover-best') || 0; } catch { return 0; } },
+  set best(v) { try { localStorage.setItem('clover-best', v); } catch {} }
+};
+const showBest = () => $('best').textContent = store.best ? `최고 기록 ${store.best}개` : '';
+
+function hud() {
+  $('count').textContent = found;
+  $('sec').textContent = Math.ceil(time);
+  $('fill').style.transform = `scaleX(${clamp(time / MAX_TIME, 0, 1)})`;
+  $('timer').classList.toggle('low', time <= 10);
+  $('hint').textContent = `힌트 ${hints}`;
+  $('hint').disabled = !hints || state !== 'play';
+}
+
+function start() {
+  stage = 0; found = 0; time = START_TIME; hints = HINTS; lastTick = -1;
+  $('panel').hidden = true; $('hud').hidden = false;
+  nextStage();
+  beep([523, 659]);
+}
+function nextStage() {
+  stage++; state = 'play'; effects = [];
+  // 플레이 밖에서 창 크기가 바뀌었을 수 있으니 캔버스부터 맞춘다
+  resize(); hud();
+}
+function later(sec, fn) { after = { t: sec, fn }; }
+
+function addTime(d) { time = clamp(time + d, 0, MAX_TIME); }
+
+function tap(x, y) {
+  if (state !== 'play') return;
+  if (Math.hypot(x - lucky.x, y - lucky.y) < Math.max(R * .95, 20)) {
+    state = 'found'; found++; addTime(FIND_BONUS);
+    effects = [{ kind: 'lift', t: 0, life: 1.5 },
+      { kind: 'text', t: 0, life: 1.4, x: lucky.x, y: lucky.y - R * 2.6, text: `찾았다! +${FIND_BONUS}초`, color: '#ffd84a' }];
+    beep([659, 784, 988, 1319]);
+    later(1.45, nextStage);
+  } else {
+    addTime(-MISS_COST);
+    effects.push({ kind: 'text', t: 0, life: .9, x, y: y - 18, text: `세잎이에요 -${MISS_COST}초`, color: '#ffb092' });
+    beep([196, 147], 'square', .05);
+  }
+  hud();
+}
+
+function useHint() {
+  if (state !== 'play' || !hints) return;
+  hints--;
+  const r = Math.max(Math.min(W, H) * .24, R * 3), a = rand(0, 7), d = rand(0, r * .6);
+  effects = effects.filter(e => e.kind !== 'spot');
+  effects.unshift({ kind: 'spot', t: 0, life: 3, r, x: lucky.x + Math.cos(a) * d, y: lucky.y + Math.sin(a) * d });
+  beep([784, 1047]);
+  hud();
+}
+
+function gameOver() {
+  state = 'over'; time = 0; hud();
+  effects = [{ kind: 'reveal', t: 0, life: 1e9 }];
+  beep([392, 330, 262]);
+  later(2, () => {
+    const record = found > store.best;
+    if (record) store.best = found;
+    $('title').textContent = found ? `${found}개 찾았어요` : '아쉬워요';
+    $('desc').textContent = record ? '최고 기록을 새로 세웠어요!'
+      : found ? '조금만 더 하면 기록을 넘을 수 있어요.' : '네잎클로버는 노란 동그라미 안에 있었어요. 다시 찾아볼까요?';
+    $('start').textContent = '다시 찾기';
+    showBest();
+    $('hud').hidden = true; $('panel').hidden = false;
+    $('start').focus({ preventScroll: true });
+  });
+}
+
+// ---------- 효과와 루프 ----------
+function drawEffects(dt) {
+  f.setTransform(dpr, 0, 0, dpr, 0, 0);
+  f.clearRect(0, 0, W, H);
+  for (const e of effects) {
+    e.t += dt;
+    const p = clamp(e.t / e.life, 0, 1);
+    if (e.kind === 'spot') {
+      f.globalAlpha = Math.min(1, e.t * 5, (e.life - e.t) * 3, 1);
+      if (f.globalAlpha < 0) f.globalAlpha = 0;
+      f.fillStyle = 'rgba(2,14,5,.78)';
+      f.beginPath(); f.rect(0, 0, W, H); f.arc(e.x, e.y, e.r, 0, Math.PI * 2, true); f.fill();
+    } else if (e.kind === 'reveal') {
+      f.fillStyle = 'rgba(2,14,5,.6)';
+      f.beginPath(); f.rect(0, 0, W, H); f.arc(lucky.x, lucky.y, R * 1.35, 0, Math.PI * 2, true); f.fill();
+      f.strokeStyle = '#ffd84a'; f.lineWidth = 4;
+      f.beginPath(); f.arc(lucky.x, lucky.y, R * 1.35, 0, Math.PI * 2); f.stroke();
+    } else if (e.kind === 'lift') {
+      const k = Math.min(1, e.t / .35), ease = 1 - (1 - k) ** 3;
+      f.fillStyle = `rgba(2,14,5,${.55 * ease})`;
+      f.fillRect(0, 0, W, H);
+      const glow = R * 3.2 * ease + 1;
+      const gr = f.createRadialGradient(lucky.x, lucky.y, 0, lucky.x, lucky.y, glow);
+      gr.addColorStop(0, 'rgba(255,226,110,.75)'); gr.addColorStop(1, 'rgba(255,226,110,0)');
+      f.fillStyle = gr;
+      f.fillRect(lucky.x - glow, lucky.y - glow, glow * 2, glow * 2);
+      stamp(f, lucky, 1 + .8 * ease, lucky.x, lucky.y, lucky.rot + (calm ? 0 : ease * .5));
+    } else if (e.kind === 'text') {
+      f.globalAlpha = Math.min(1, (1 - p) * 3);
+      f.font = '26px Jua, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif';
+      f.textAlign = 'center';
+      const half = f.measureText(e.text).width / 2 + 10;
+      const x = clamp(e.x, half, W - half), y = Math.max(100, e.y) - (calm ? 0 : p * 24);
+      f.lineWidth = 7; f.lineJoin = 'round'; f.strokeStyle = '#08200c';
+      f.strokeText(e.text, x, y);
+      f.fillStyle = e.color; f.fillText(e.text, x, y);
+    }
+    f.globalAlpha = 1;
+  }
+  effects = effects.filter(e => e.t < e.life);
+}
+
+let prev = performance.now();
+function frame(now) {
+  const dt = clamp((now - prev) / 1000, 0, .1);   // 탭을 벗어나면 시간이 멈춘다
+  prev = now;
+  if (state === 'play') {
+    time -= dt;
+    const s = Math.ceil(time);
+    if (s !== lastTick) { lastTick = s; if (s <= 5 && s > 0) beep([880], 'sine', .06); }
+    if (time <= 0) gameOver(); else hud();
+  }
+  drawEffects(dt);
+  if (after && (after.t -= dt) <= 0) { const fn = after.fn; after = null; fn(); }
+  requestAnimationFrame(frame);
+}
+
+field.addEventListener('pointerdown', e => { if (e.button === 0) tap(e.clientX, e.clientY); });
+$('start').onclick = start;
+$('hint').onclick = useHint;
+$('mute').onclick = () => {
+  muted = !muted;
+  $('mute').textContent = muted ? '소리 켜기' : '소리 끄기';
+  $('mute').setAttribute('aria-pressed', muted);
+};
+
+showBest();
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
